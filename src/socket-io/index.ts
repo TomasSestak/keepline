@@ -33,11 +33,12 @@ import {
   type SocketIoAuth,
   SocketIoConnectError,
   type SocketIoConnectErrorReason,
+  type SocketIoConnectPhase,
   wrapTransport
 } from './transport';
 
 export { REFUSED_CLOSE_CODE, SocketIoConnectError, SocketIoProtocolError };
-export type { SocketIoAuth, SocketIoConnectErrorReason };
+export type { SocketIoAuth, SocketIoConnectErrorReason, SocketIoConnectPhase };
 
 /**
  * An event map, in the same shape `socket.io` uses for its typed events:
@@ -82,26 +83,29 @@ export interface SocketIoOptions {
   /**
    * Called exactly once for every refused CONNECT, right after keepline has
    * processed the {@link REFUSED_CLOSE_CODE} close (`onClose` has run and the
-   * socket has settled, normally `closed`) — so it sees every 1008 this codec reports, not only
-   * the ones with a server message. `error.reason` says how the refusal
-   * arrived: a CONNECT_ERROR (`44`) packet such as an auth middleware's
-   * `next(new Error(...))` (`'connect-error'`, with the server's
-   * `message`/`data`), a failed `auth()` (`'auth-failed'`), the server ending
-   * the session instead of acknowledging (`'session-ended'`), or the
-   * connection closing before the acknowledgement (`'closed-before-ack'`,
-   * with `closeCode`).
+   * socket has settled, normally `closed`), so it sees every 1008 this codec
+   * reports. `error.reason` says how the refusal arrived: a CONNECT_ERROR
+   * (`44`) packet such as an auth middleware's `next(new Error(...))`
+   * (`'connect-error'`, with the server's `message`/`data`), a failed
+   * `auth()` (`'auth-failed'`), the server ending the session instead of
+   * acknowledging (`'session-ended'`), or the connection closing before the
+   * acknowledgement (`'closed-before-ack'`, with `closeCode`): with an
+   * auth-failure code (1008, 3000, 4001, 4401, 4403), or five attempts in a
+   * row dropping after the CONNECT was sent (counted per socket). `error.phase`, `error.attempt`
+   * and `error.elapsedMs` say where the attempt was, which attempt of the
+   * current run it was, and how long after the WebSocket opened it ended.
    *
-   * Only `'connect-error'` is certainly the server's answer. A
-   * `'closed-before-ack'` can also be a network drop right after the CONNECT,
-   * so branch on `error.reason` before treating a call as "credentials
-   * rejected". `socket.reconnect()` from here starts a new attempt at once,
-   * without backoff; call it once something has changed (fresh credentials),
-   * not unconditionally.
+   * Only `'connect-error'` is certainly the server's answer. Branch on
+   * `error.reason` before treating a call as "credentials rejected".
+   * `socket.reconnect()` from here starts a new attempt at once, without
+   * backoff; call it once something has changed (fresh credentials), not
+   * unconditionally.
    *
-   * Not refusals, and not reported here: a close before the CONNECT is sent
-   * (before the Engine.IO handshake, or while `auth()` resolves) unless its
-   * code rejects credentials (1008, 3000, 4001, 4401, 4403); a
-   * 1001/1012/1013/1014 "come back later"; `socket.close()`.
+   * Not refusals, and not reported here: a single drop before the ack (a
+   * `1006` from a mobile network, proxy or VPN, say), which keepline retries
+   * with its usual backoff; a close before the CONNECT is sent (before the
+   * Engine.IO handshake, or while `auth()` resolves) unless its code rejects
+   * credentials; a 1001/1012/1013/1014 "come back later"; `socket.close()`.
    */
   onConnectError?: (error: SocketIoConnectError) => void;
   /**
@@ -200,22 +204,28 @@ export const socketIo = <
 ): SocketIoCodec<TListen, TEmit> => {
   const namespace = normalizeNamespace(config.namespace);
   const prefix = namespacePrefix(namespace);
-  const transportConfig = {
-    namespace,
-    auth: config.auth,
-    onConnectError: config.onConnectError
-  };
-
   const createRaw = config.socketFactory;
-  const socketFactory: SocketFactory = (url, protocols) =>
-    wrapTransport(
-      createRaw
-        ? createRaw(url, protocols)
-        : protocols === undefined
-          ? new WebSocket(url)
-          : new WebSocket(url, protocols),
-      transportConfig
-    );
+  // One factory per read of `options.socketFactory`, so every socket the
+  // options are spread into (createSocket and useSocket read it once) counts
+  // its own attempts, even when several share this codec. Sockets built from
+  // one stored copy of the options share a factory, and so a count.
+  const createSocketFactory = (): SocketFactory => {
+    const transportConfig = {
+      namespace,
+      auth: config.auth,
+      onConnectError: config.onConnectError,
+      run: { started: 0, dropsBeforeAck: 0 }
+    };
+    return (url, protocols) =>
+      wrapTransport(
+        createRaw
+          ? createRaw(url, protocols)
+          : protocols === undefined
+            ? new WebSocket(url)
+            : new WebSocket(url, protocols),
+        transportConfig
+      );
+  };
 
   const decode = (data: RawData): SocketIoMessage<TListen> => {
     if (typeof data !== 'string') {
@@ -310,7 +320,9 @@ export const socketIo = <
   Object.defineProperty(options, 'socketFactory', {
     enumerable: true,
     get: () =>
-      createRaw || typeof WebSocket !== 'undefined' ? socketFactory : undefined
+      createRaw || typeof WebSocket !== 'undefined'
+        ? createSocketFactory()
+        : undefined
   });
 
   return {

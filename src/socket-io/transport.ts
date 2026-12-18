@@ -21,12 +21,14 @@ export const REFUSED_CLOSE_CODE = 1008;
  * - `'session-ended'` — the server ended the session (Engine.IO close `1`, or
  *   namespace DISCONNECT `41`) instead of acknowledging the CONNECT.
  * - `'closed-before-ack'` — the WebSocket closed before the CONNECT was
- *   acknowledged: after it was sent, with any code but a "come back later"
- *   one (1001/1012/1013/1014) — a server, gateway or proxy that rejects by
- *   dropping the connection, though also a network drop at that moment; or
- *   before it was sent, with an auth-failure code (1008, 3000, 4001, 4401,
- *   4403) — a gateway or proxy rejecting the upgrade. `closeCode` is that
- *   close's code, the only detail there is.
+ *   acknowledged, and the server did not say why: either with an
+ *   auth-failure code (1008, 3000, 4001, 4401, 4403), at any point before the
+ *   ack — a gateway or proxy rejecting the client — or, after the CONNECT was
+ *   sent, with any other code but a "come back later" one
+ *   (1001/1012/1013/1014) {@link MAX_DROPS_BEFORE_ACK} attempts in a row.
+ *   A single such drop is a network blip (mobile network, proxy, VPN) and is
+ *   retried with backoff, unreported. `closeCode` is the last close's code,
+ *   the only detail there is.
  */
 export type SocketIoConnectErrorReason =
   | 'connect-error'
@@ -35,12 +37,50 @@ export type SocketIoConnectErrorReason =
   | 'closed-before-ack';
 
 /**
+ * How far the connection attempt got before it was refused:
+ *
+ * - `'handshake'` — waiting for the Engine.IO handshake (`0`), possibly
+ *   before the WebSocket even opened.
+ * - `'authorizing'` — handshake done, `auth()` resolving; nothing sent yet.
+ * - `'awaiting-ack'` — CONNECT (`40`) sent, no answer yet.
+ */
+export type SocketIoConnectPhase = 'handshake' | 'authorizing' | 'awaiting-ack';
+
+/**
+ * How many attempts in a row may drop after the CONNECT was sent and before
+ * it was acknowledged (with a code keepline retries that is neither an auth
+ * failure nor "come back later"): the fifth such drop in a row is reported as
+ * a `'closed-before-ack'` refusal instead of retried. An attempt that ends any
+ * other way — acknowledged, refused, dropped before the CONNECT was sent,
+ * closed by keepline, timed out, "come back later" — breaks the streak.
+ */
+const MAX_DROPS_BEFORE_ACK = 5;
+
+/**
  * A refused Socket.IO CONNECT, passed to `onConnectError` once per refusal,
  * right after keepline has processed the {@link REFUSED_CLOSE_CODE} close.
  */
 export class SocketIoConnectError extends KeeplineError {
   /** How the CONNECT was refused. */
   readonly reason: SocketIoConnectErrorReason;
+  /**
+   * Where the refused attempt was. `undefined` only on an error constructed
+   * outside the codec.
+   */
+  readonly phase: SocketIoConnectPhase | undefined;
+  /**
+   * 1-based number of the refused attempt, counted since the last
+   * acknowledged CONNECT or the last refusal, whichever is later (so `5` for
+   * the refusal after {@link MAX_DROPS_BEFORE_ACK} drops). Counted by the
+   * codec, which does not see keepline's own `attempt`; they match unless
+   * something else ended an attempt in between.
+   */
+  readonly attempt: number | undefined;
+  /**
+   * Milliseconds from the WebSocket's `open` to the refusal. `undefined` when
+   * the WebSocket never opened (a refusal before the upgrade completed).
+   */
+  readonly elapsedMs: number | undefined;
   /**
    * The `data` field of the CONNECT_ERROR payload, if the server sent one.
    * Always `undefined` unless `reason` is `'connect-error'`.
@@ -61,6 +101,9 @@ export class SocketIoConnectError extends KeeplineError {
       /** Default `'connect-error'`. */
       reason?: SocketIoConnectErrorReason;
       closeCode?: number;
+      phase?: SocketIoConnectPhase;
+      attempt?: number;
+      elapsedMs?: number;
     }
   ) {
     super(message, options);
@@ -68,6 +111,9 @@ export class SocketIoConnectError extends KeeplineError {
     this.reason = options?.reason ?? 'connect-error';
     this.data = data;
     this.closeCode = options?.closeCode;
+    this.phase = options?.phase;
+    this.attempt = options?.attempt;
+    this.elapsedMs = options?.elapsedMs;
   }
 }
 
@@ -77,10 +123,26 @@ export type SocketIoAuth =
   | undefined
   | (() => object | null | undefined | Promise<object | null | undefined>);
 
+/**
+ * State that outlives one transport: the run of attempts since the last
+ * acknowledged CONNECT or refusal. Owned by the codec, shared by every
+ * transport it wraps.
+ */
+export interface AttemptRun {
+  /** Attempts started in this run, including the current one. */
+  started: number;
+  /**
+   * How many of the latest attempts in a row dropped after the CONNECT and
+   * before the ack. Any attempt that ends another way sets it back to 0.
+   */
+  dropsBeforeAck: number;
+}
+
 export interface TransportConfig {
   namespace: string;
   auth: SocketIoAuth;
   onConnectError: ((error: SocketIoConnectError) => void) | undefined;
+  run: AttemptRun;
 }
 
 type Listener = (event: unknown) => void;
@@ -126,6 +188,19 @@ const isDeliberateRetrySignal = (code: number | undefined): boolean =>
  * the same reason. Before the CONNECT is sent, only these are a refusal: a
  * gateway or proxy turning the upgrade away before Socket.IO is involved.
  */
+/**
+ * Close codes keepline never retries besides the auth failures — core's
+ * protocol, too-large and TLS categories, inlined for the same reason. Such a
+ * close ends the run on its own, so it is not counted as a drop.
+ */
+const isFatalClose = (code: number | undefined): boolean =>
+  code === 1002 ||
+  code === 1003 ||
+  code === 1007 ||
+  code === 1009 ||
+  code === 1010 ||
+  code === 1015;
+
 const isAuthFailureClose = (code: number | undefined): boolean =>
   code === 1008 ||
   code === 3000 ||
@@ -146,15 +221,23 @@ const isAuthFailureClose = (code: number | undefined): boolean =>
  * Failures are translated into close events keepline already has policy for:
  * a refused CONNECT becomes 1008 (policy — never retried), a dead ping loop
  * becomes 1006 (abnormal — retried), a server-side disconnect becomes
- * 1000/1001 (retried). Only application frames are forwarded as messages.
+ * 1000/1001 (retried). A connection that drops before the CONNECT ack keeps
+ * its own code, so keepline retries it with its usual backoff and budget,
+ * until {@link MAX_DROPS_BEFORE_ACK} drops in a row turn into a refusal.
+ * Only application frames are forwarded as messages.
  */
 export const wrapTransport = (
   raw: WebSocketLike,
   config: TransportConfig
 ): WebSocketLike => {
-  const { namespace } = config;
+  const { namespace, run } = config;
+  /** This attempt ended as a counted drop; anything else breaks the streak. */
+  let countedDrop = false;
   const prefix = namespacePrefix(namespace);
   const listeners = new Map<string, Set<Listener>>();
+  run.started += 1;
+  /** `Date.now()` at the raw WebSocket's `open`, if it has opened. */
+  let openedAt: number | undefined;
 
   let phase: Phase = 'handshake';
   /** `close()` was called by keepline; the raw close is forwarded verbatim. */
@@ -198,6 +281,9 @@ export const wrapTransport = (
   const terminate = (event: CloseEventShape, afterClose?: () => void): void => {
     if (phase === 'done') return;
     phase = 'done';
+    // After keepline's own close() the streak is already broken, and a late
+    // raw close must not reset what newer attempts have counted since.
+    if (!countedDrop && !clientClosed) run.dropsBeforeAck = 0;
     clearPingTimer();
     detach();
     try {
@@ -216,13 +302,36 @@ export const wrapTransport = (
   };
 
   /**
+   * A refusal of this attempt, stamped with where and when it happened. Must
+   * be built before `terminate`, which moves `phase` to `done`.
+   */
+  const connectError = (
+    message: string,
+    data: unknown,
+    options: {
+      reason: SocketIoConnectErrorReason;
+      cause?: unknown;
+      closeCode?: number;
+    }
+  ): SocketIoConnectError =>
+    new SocketIoConnectError(message, data, {
+      ...options,
+      phase: phase as SocketIoConnectPhase,
+      attempt: run.started,
+      elapsedMs: openedAt === undefined ? undefined : Date.now() - openedAt
+    });
+
+  /**
    * The one way a CONNECT is refused: close with 1008, then tell the app.
    * Telling it only after keepline has settled the close means the app sees
    * the socket `closed`, and a `reconnect()` from the callback starts a clean
    * attempt instead of abandoning one keepline still thinks is connecting.
    * `closeReason` defaults to `socket.io: ${error.message}`.
    */
-  const refuse = (error: SocketIoConnectError, closeReason?: string): void =>
+  const refuse = (error: SocketIoConnectError, closeReason?: string): void => {
+    // A refusal ends the run: a later reconnect() starts with a full count.
+    run.started = 0;
+    run.dropsBeforeAck = 0;
     terminate(
       {
         code: REFUSED_CLOSE_CODE,
@@ -237,15 +346,15 @@ export const wrapTransport = (
         }
       }
     );
+  };
 
   const failAuth = (error: unknown): void => {
     if (phase !== 'authorizing' || clientClosed) return;
     refuse(
-      new SocketIoConnectError(
-        `auth() failed: ${errorMessage(error)}`,
-        undefined,
-        { reason: 'auth-failed', cause: error }
-      )
+      connectError(`auth() failed: ${errorMessage(error)}`, undefined, {
+        reason: 'auth-failed',
+        cause: error
+      })
     );
   };
 
@@ -332,11 +441,9 @@ export const wrapTransport = (
   const endSession = (code: number, reason: string): void => {
     if (phase === 'awaiting-ack') {
       refuse(
-        new SocketIoConnectError(
-          `${reason} before acknowledging CONNECT`,
-          undefined,
-          { reason: 'session-ended' }
-        )
+        connectError(`${reason} before acknowledging CONNECT`, undefined, {
+          reason: 'session-ended'
+        })
       );
       return;
     }
@@ -361,6 +468,8 @@ export const wrapTransport = (
     if (kind === PacketType.CONNECT) {
       if (phase !== 'awaiting-ack') return false;
       phase = 'connected';
+      run.started = 0;
+      run.dropsBeforeAck = 0;
       dispatch('open', { type: 'open' });
       return true;
     }
@@ -376,11 +485,12 @@ export const wrapTransport = (
         // Still a refusal; just one without a readable reason.
       }
       refuse(
-        new SocketIoConnectError(
+        connectError(
           typeof body.message === 'string'
             ? body.message
             : 'connection refused',
-          body.data
+          body.data,
+          { reason: 'connect-error' }
         )
       );
       return true;
@@ -442,7 +552,7 @@ export const wrapTransport = (
     if (phase === 'awaiting-ack' && !clientClosed) {
       // keepline abandons a transport whose `error` is not followed by `close`
       // within 50ms and retries it as a plain error. Hold the error so the
-      // refusal below is classified by its (synthesized) close instead.
+      // attempt is classified by its close instead: a refusal or a drop.
       heldError = { event };
       return;
     }
@@ -453,21 +563,33 @@ export const wrapTransport = (
     if (phase === 'done') return;
     const close = event as Partial<CloseEventShape>;
 
-    // In answer to our CONNECT, any close but "come back later" is a refusal:
-    // what an auth middleware that drops instead of sending `44` looks like.
-    // Before the CONNECT is sent, only a close that rejects credentials is.
-    const refused =
-      !clientClosed &&
-      (phase === 'awaiting-ack'
-        ? !isDeliberateRetrySignal(close.code)
-        : phase !== 'connected' && isAuthFailureClose(close.code));
+    // A refusal needs the server to have said so. Before the ack, that is a
+    // close with an auth-failure code. Any other close after the CONNECT was
+    // sent is a drop — a mobile network, proxy or VPN cutting the connection
+    // looks exactly like this — and keeps its code so keepline retries it,
+    // until too many in a row say the server is turning us away after all.
+    // "Come back later" codes are neither: retried, and not counted; nor is
+    // a close keepline will not retry anyway, which ends the run by itself.
+    let refused = false;
+    if (!clientClosed && phase !== 'connected') {
+      if (isAuthFailureClose(close.code)) refused = true;
+      else if (
+        phase === 'awaiting-ack' &&
+        !isDeliberateRetrySignal(close.code) &&
+        !isFatalClose(close.code)
+      ) {
+        countedDrop = true;
+        run.dropsBeforeAck += 1;
+        refused = run.dropsBeforeAck >= MAX_DROPS_BEFORE_ACK;
+      }
+    }
     if (refused) {
       const detail =
         close.code === undefined
           ? ''
           : ` (${close.code}${close.reason ? ` ${close.reason}` : ''})`;
       refuse(
-        new SocketIoConnectError(
+        connectError(
           `connection closed${detail} before CONNECT was acknowledged`,
           undefined,
           { reason: 'closed-before-ack', closeCode: close.code }
@@ -485,6 +607,10 @@ export const wrapTransport = (
     });
   }
 
+  // Only stamps the time, so it is harmless if it outlives `detach`.
+  raw.addEventListener('open', () => {
+    openedAt = Date.now();
+  });
   raw.addEventListener('message', onRawMessage);
   raw.addEventListener('error', onRawError);
   raw.addEventListener('close', onRawClose);
@@ -525,6 +651,9 @@ export const wrapTransport = (
     close(code, reason) {
       if (clientClosed || phase === 'done') return;
       clientClosed = true;
+      // keepline ended this attempt (close, reconnect, connect timeout): not
+      // a drop, so the streak is broken.
+      run.dropsBeforeAck = 0;
       clearPingTimer();
       if (phase === 'connected' && raw.readyState === raw.OPEN) {
         try {

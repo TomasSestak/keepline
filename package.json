@@ -1,6 +1,6 @@
 {
   "name": "keepline",
-  "version": "0.7.2",
+  "version": "0.7.3",
   "description": "Typed, dependency-free WebSocket client with resilient reconnection, heartbeats, queues, schema validation, subscriptions, observability, and React 18+ bindings.",
   "keywords": [
     "websocket",
@@ -185,7 +185,7 @@
     {
       "name": "socket-io (keepline/socket-io)",
       "path": "dist/socket-io/index.js",
-      "limit": "3 kB"
+      "limit": "3.2 kB"
     }
   ],
   "packageManager": "bun@1.3.10"
