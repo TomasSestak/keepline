@@ -47,11 +47,12 @@ export type SocketIoConnectErrorReason =
 export type SocketIoConnectPhase = 'handshake' | 'authorizing' | 'awaiting-ack';
 
 /**
- * Consecutive attempts whose connection closes after the CONNECT was sent and
- * before it was acknowledged (with a code that is neither an auth failure nor
- * "come back later") that are retried before the next one is reported as a
- * `'closed-before-ack'` refusal. The fifth such drop in a row is the refusal.
- * An acknowledged CONNECT, or any refusal, starts the count again.
+ * How many attempts in a row may drop after the CONNECT was sent and before
+ * it was acknowledged (with a code keepline retries that is neither an auth
+ * failure nor "come back later"): the fifth such drop in a row is reported as
+ * a `'closed-before-ack'` refusal instead of retried. An attempt that ends any
+ * other way — acknowledged, refused, dropped before the CONNECT was sent,
+ * closed by keepline, timed out, "come back later" — breaks the streak.
  */
 const MAX_DROPS_BEFORE_ACK = 5;
 
@@ -130,7 +131,10 @@ export type SocketIoAuth =
 export interface AttemptRun {
   /** Attempts started in this run, including the current one. */
   started: number;
-  /** Of those, how many dropped after the CONNECT and before the ack. */
+  /**
+   * How many of the latest attempts in a row dropped after the CONNECT and
+   * before the ack. Any attempt that ends another way sets it back to 0.
+   */
   dropsBeforeAck: number;
 }
 
@@ -184,6 +188,19 @@ const isDeliberateRetrySignal = (code: number | undefined): boolean =>
  * the same reason. Before the CONNECT is sent, only these are a refusal: a
  * gateway or proxy turning the upgrade away before Socket.IO is involved.
  */
+/**
+ * Close codes keepline never retries besides the auth failures — core's
+ * protocol, too-large and TLS categories, inlined for the same reason. Such a
+ * close ends the run on its own, so it is not counted as a drop.
+ */
+const isFatalClose = (code: number | undefined): boolean =>
+  code === 1002 ||
+  code === 1003 ||
+  code === 1007 ||
+  code === 1009 ||
+  code === 1010 ||
+  code === 1015;
+
 const isAuthFailureClose = (code: number | undefined): boolean =>
   code === 1008 ||
   code === 3000 ||
@@ -214,6 +231,8 @@ export const wrapTransport = (
   config: TransportConfig
 ): WebSocketLike => {
   const { namespace, run } = config;
+  /** This attempt ended as a counted drop; anything else breaks the streak. */
+  let countedDrop = false;
   const prefix = namespacePrefix(namespace);
   const listeners = new Map<string, Set<Listener>>();
   run.started += 1;
@@ -262,6 +281,7 @@ export const wrapTransport = (
   const terminate = (event: CloseEventShape, afterClose?: () => void): void => {
     if (phase === 'done') return;
     phase = 'done';
+    if (!countedDrop) run.dropsBeforeAck = 0;
     clearPingTimer();
     detach();
     try {
@@ -546,14 +566,17 @@ export const wrapTransport = (
     // sent is a drop — a mobile network, proxy or VPN cutting the connection
     // looks exactly like this — and keeps its code so keepline retries it,
     // until too many in a row say the server is turning us away after all.
-    // "Come back later" codes are neither: retried, and not counted.
+    // "Come back later" codes are neither: retried, and not counted; nor is
+    // a close keepline will not retry anyway, which ends the run by itself.
     let refused = false;
     if (!clientClosed && phase !== 'connected') {
       if (isAuthFailureClose(close.code)) refused = true;
       else if (
         phase === 'awaiting-ack' &&
-        !isDeliberateRetrySignal(close.code)
+        !isDeliberateRetrySignal(close.code) &&
+        !isFatalClose(close.code)
       ) {
+        countedDrop = true;
         run.dropsBeforeAck += 1;
         refused = run.dropsBeforeAck >= MAX_DROPS_BEFORE_ACK;
       }
@@ -626,6 +649,9 @@ export const wrapTransport = (
     close(code, reason) {
       if (clientClosed || phase === 'done') return;
       clientClosed = true;
+      // keepline ended this attempt (close, reconnect, connect timeout): not
+      // a drop, so the streak is broken.
+      run.dropsBeforeAck = 0;
       clearPingTimer();
       if (phase === 'connected' && raw.readyState === raw.OPEN) {
         try {

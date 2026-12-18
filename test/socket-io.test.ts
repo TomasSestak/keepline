@@ -892,6 +892,132 @@ describe('refused connections stop reconnecting', () => {
   );
 });
 
+describe('counting drops before the ack', () => {
+  /** One post-CONNECT drop on the newest transport, then wait for the retry. */
+  const dropAfterConnect = async (code = 1006) => {
+    const next = MockWebSocket.instances.length + 1;
+    await awaitAck();
+    last().serverClose({ code });
+    await vi.waitFor(() => expect(MockWebSocket.instances).toHaveLength(next));
+  };
+
+  it.each([
+    [
+      'a drop before the handshake',
+      () => {
+        last().acceptConnection();
+        last().serverClose({ code: 1006 });
+      }
+    ],
+    [
+      'a 1012 "come back later"',
+      async () => {
+        await awaitAck();
+        last().serverClose({ code: 1012 });
+      }
+    ],
+    [
+      'a ping timeout',
+      async () => {
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+        await awaitAck();
+        // Ping window, then the 10ms backoff, both on the fake clock.
+        vi.advanceTimersByTime(45_000 + 10);
+        vi.useRealTimers();
+      }
+    ]
+  ])('starts the streak again after %s', async (_, interrupt) => {
+    const onConnectError = vi.fn();
+    const { socket } = setup({ onConnectError });
+    for (let i = 0; i < 4; i += 1) await dropAfterConnect();
+    const next = MockWebSocket.instances.length + 1;
+    await interrupt();
+    await vi.waitFor(() => expect(MockWebSocket.instances).toHaveLength(next));
+    for (let i = 0; i < 4; i += 1) await dropAfterConnect();
+    expect(onConnectError).not.toHaveBeenCalled();
+    expect(socket.status).toBe('reconnecting');
+  });
+
+  it('starts the streak again after the app reconnects mid-attempt', async () => {
+    const onConnectError = vi.fn();
+    const { socket } = setup({ onConnectError });
+    for (let i = 0; i < 4; i += 1) await dropAfterConnect();
+    await awaitAck();
+    socket.reconnect();
+    await vi.waitFor(() => expect(MockWebSocket.instances).toHaveLength(6));
+    for (let i = 0; i < 4; i += 1) await dropAfterConnect();
+    expect(onConnectError).not.toHaveBeenCalled();
+  });
+
+  it('does not count a close keepline will not retry, such as 1002', async () => {
+    const onConnectError = vi.fn();
+    const { socket, events } = setup({ onConnectError });
+    for (let i = 0; i < 4; i += 1) await dropAfterConnect();
+    await awaitAck();
+    last().serverClose({ code: 1002 });
+    expect(ofType(events, 'close').at(-1)).toMatchObject({
+      code: 1002,
+      willReconnect: false
+    });
+    expect(socket.status).toBe('closed');
+    expect(onConnectError).not.toHaveBeenCalled();
+
+    // Brought back deliberately, the next drop is the first of a new streak.
+    socket.reconnect();
+    for (let i = 0; i < 4; i += 1) await dropAfterConnect();
+    expect(onConnectError).not.toHaveBeenCalled();
+  });
+
+  it('counts each socket separately when they share one codec', async () => {
+    const onConnectError = vi.fn();
+    const io = socketIo<ServerEvents, ClientEvents>({
+      socketFactory: mockSocketFactory,
+      onConnectError
+    });
+    const open = () => {
+      const socket = createSocket({
+        url: 'ws://example.test/socket.io/?EIO=4&transport=websocket',
+        reconnect: { backoff: constantBackoff(10) },
+        ...io.options
+      });
+      created.push(socket);
+      return { socket, ws: () => last() };
+    };
+    const a = open();
+    const wsA: MockWebSocket[] = [last()];
+    const b = open();
+    const wsB: MockWebSocket[] = [last()];
+    const latest = (list: MockWebSocket[]) =>
+      list[list.length - 1] as MockWebSocket;
+    const drop = async (list: MockWebSocket[]) => {
+      const before = MockWebSocket.instances.length;
+      await awaitAck(latest(list));
+      latest(list).serverClose({ code: 1006 });
+      await vi.waitFor(() =>
+        expect(MockWebSocket.instances.length).toBe(before + 1)
+      );
+      list.push(last());
+    };
+
+    // Three drops each: six together, but neither socket has five.
+    for (let i = 0; i < 3; i += 1) {
+      await drop(wsA);
+      await drop(wsB);
+    }
+    expect(onConnectError).not.toHaveBeenCalled();
+
+    // An ack on A does not reset B's streak.
+    await connect(latest(wsA));
+    expect(a.socket.status).toBe('open');
+    await drop(wsB);
+    await awaitAck(latest(wsB));
+    latest(wsB).serverClose({ code: 1006 });
+    expect(onlyCall(onConnectError)).toMatchObject({ attempt: 5 });
+    expect(b.socket.status).toBe('closed');
+    expect(a.socket.status).toBe('open');
+  });
+});
+
 describe('SocketIoConnectError context', () => {
   it('reports the time since the WebSocket opened', async () => {
     vi.useFakeTimers();

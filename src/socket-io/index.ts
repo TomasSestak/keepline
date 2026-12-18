@@ -91,7 +91,7 @@ export interface SocketIoOptions {
    * acknowledging (`'session-ended'`), or the connection closing before the
    * acknowledgement (`'closed-before-ack'`, with `closeCode`): with an
    * auth-failure code (1008, 3000, 4001, 4401, 4403), or five attempts in a
-   * row dropping after the CONNECT was sent. `error.phase`, `error.attempt`
+   * row dropping after the CONNECT was sent (counted per socket). `error.phase`, `error.attempt`
    * and `error.elapsedMs` say where the attempt was, which attempt of the
    * current run it was, and how long after the WebSocket opened it ended.
    *
@@ -204,24 +204,27 @@ export const socketIo = <
 ): SocketIoCodec<TListen, TEmit> => {
   const namespace = normalizeNamespace(config.namespace);
   const prefix = namespacePrefix(namespace);
-  const transportConfig = {
-    namespace,
-    auth: config.auth,
-    onConnectError: config.onConnectError,
-    // Per codec, so drops are counted across the transports of one socket.
-    run: { started: 0, dropsBeforeAck: 0 }
-  };
-
   const createRaw = config.socketFactory;
-  const socketFactory: SocketFactory = (url, protocols) =>
-    wrapTransport(
-      createRaw
-        ? createRaw(url, protocols)
-        : protocols === undefined
-          ? new WebSocket(url)
-          : new WebSocket(url, protocols),
-      transportConfig
-    );
+  // One factory per read of `options.socketFactory`, so every socket the
+  // options are spread into (createSocket and useSocket read it once) counts
+  // its own attempts, even when several share this codec.
+  const createSocketFactory = (): SocketFactory => {
+    const transportConfig = {
+      namespace,
+      auth: config.auth,
+      onConnectError: config.onConnectError,
+      run: { started: 0, dropsBeforeAck: 0 }
+    };
+    return (url, protocols) =>
+      wrapTransport(
+        createRaw
+          ? createRaw(url, protocols)
+          : protocols === undefined
+            ? new WebSocket(url)
+            : new WebSocket(url, protocols),
+        transportConfig
+      );
+  };
 
   const decode = (data: RawData): SocketIoMessage<TListen> => {
     if (typeof data !== 'string') {
@@ -316,7 +319,9 @@ export const socketIo = <
   Object.defineProperty(options, 'socketFactory', {
     enumerable: true,
     get: () =>
-      createRaw || typeof WebSocket !== 'undefined' ? socketFactory : undefined
+      createRaw || typeof WebSocket !== 'undefined'
+        ? createSocketFactory()
+        : undefined
   });
 
   return {
