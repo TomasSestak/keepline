@@ -949,6 +949,29 @@ describe('counting drops before the ack', () => {
     expect(onConnectError).not.toHaveBeenCalled();
   });
 
+  it('ignores a late raw close from a transport keepline already closed', async () => {
+    const onConnectError = vi.fn();
+    const { socket } = setup({ onConnectError });
+    await awaitAck();
+    // Attempt A is abandoned, but its raw close hangs (a dead network).
+    const abandoned = last();
+    abandoned.close = () => {};
+    socket.reconnect();
+    await vi.waitFor(() => expect(MockWebSocket.instances).toHaveLength(2));
+
+    for (let i = 0; i < 4; i += 1) await dropAfterConnect();
+    // A's close finally arrives: it must not wipe the newer attempts' streak.
+    abandoned.serverClose({ code: 1006 });
+    await awaitAck();
+    last().serverClose({ code: 1006 });
+    expect(onlyCall(onConnectError)).toMatchObject({
+      reason: 'closed-before-ack',
+      // A counts as an attempt of this run too: six since the last ack.
+      attempt: 6
+    });
+    expect(socket.status).toBe('closed');
+  });
+
   it('does not count a close keepline will not retry, such as 1002', async () => {
     const onConnectError = vi.fn();
     const { socket, events } = setup({ onConnectError });

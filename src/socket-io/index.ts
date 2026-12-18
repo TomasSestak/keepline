@@ -207,7 +207,8 @@ export const socketIo = <
   const createRaw = config.socketFactory;
   // One factory per read of `options.socketFactory`, so every socket the
   // options are spread into (createSocket and useSocket read it once) counts
-  // its own attempts, even when several share this codec.
+  // its own attempts, even when several share this codec. Sockets built from
+  // one stored copy of the options share a factory, and so a count.
   const createSocketFactory = (): SocketFactory => {
     const transportConfig = {
       namespace,

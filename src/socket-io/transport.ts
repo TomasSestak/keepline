@@ -281,7 +281,9 @@ export const wrapTransport = (
   const terminate = (event: CloseEventShape, afterClose?: () => void): void => {
     if (phase === 'done') return;
     phase = 'done';
-    if (!countedDrop) run.dropsBeforeAck = 0;
+    // After keepline's own close() the streak is already broken, and a late
+    // raw close must not reset what newer attempts have counted since.
+    if (!countedDrop && !clientClosed) run.dropsBeforeAck = 0;
     clearPingTimer();
     detach();
     try {
