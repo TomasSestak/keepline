@@ -97,13 +97,27 @@ const closes = (events: KeeplineEvent[]) =>
 
 const expectStaysDown = async (
   socket: Socket<unknown, unknown>,
-  attempts: () => number
+  attempts: () => number,
+  expected = 1
 ) => {
   await vi.waitFor(() => expect(socket.status).toBe('closed'));
   await settle(200); // ten backoff periods: a loop would have shown by now
   expect(socket.status).toBe('closed');
-  expect(attempts()).toBe(1);
+  expect(attempts()).toBe(expected);
 };
+
+/** Four drops retried, the fifth reported as a refusal. */
+const dropsThenRefusal = (code: number) => [
+  ...Array.from({ length: 4 }, () =>
+    expect.objectContaining({ code, willReconnect: true })
+  ),
+  expect.objectContaining({
+    code: 1008,
+    category: 'policy',
+    reason: 'socket.io: connection closed before CONNECT was acknowledged',
+    willReconnect: false
+  })
+];
 
 describe('against a real socket.io v4 server', () => {
   it('connects with auth and query, receives events, and emits', async () => {
@@ -192,7 +206,7 @@ describe('against a real socket.io v4 server', () => {
     });
   });
 
-  it('stops reconnecting when the server drops the connection on CONNECT', async () => {
+  it('retries a connection the server drops on CONNECT, then reports it after five drops', async () => {
     let attempts = 0;
     const { base } = await startServer({}, (io) => {
       io.use((socket) => {
@@ -205,14 +219,8 @@ describe('against a real socket.io v4 server', () => {
     const onConnectError = vi.fn<(error: SocketIoConnectError) => void>();
     const { socket, events } = connectClient(base, { onConnectError });
 
-    await expectStaysDown(socket, () => attempts);
-    expect(closes(events)).toEqual([
-      expect.objectContaining({
-        code: 1008,
-        category: 'policy',
-        willReconnect: false
-      })
-    ]);
+    await expectStaysDown(socket, () => attempts, 5);
+    expect(closes(events)).toEqual(dropsThenRefusal(1006));
     expect(onConnectError).toHaveBeenCalledTimes(1);
     expect(onConnectError.mock.calls[0]?.[0]).toMatchObject({
       reason: 'closed-before-ack',
@@ -220,12 +228,35 @@ describe('against a real socket.io v4 server', () => {
       data: undefined
     });
 
-    // Credentials refreshed: the app asks again, explicitly.
+    // The app asks again, explicitly: a fresh run of five, then one report.
     socket.reconnect();
-    await vi.waitFor(() => expect(attempts).toBe(2));
+    await expectStaysDown(socket, () => attempts, 10);
+    expect(onConnectError).toHaveBeenCalledTimes(2);
   });
 
-  it('reports the server closing the Engine.IO connection on CONNECT as a refusal', async () => {
+  it('recovers from a single dropped CONNECT without reporting it', async () => {
+    let attempts = 0;
+    const { base } = await startServer({}, (io) => {
+      io.use((socket, next) => {
+        attempts += 1;
+        // The first handshake is lost in transit; the retry gets through.
+        if (attempts === 1) socket.request.socket.destroy();
+        else next();
+      });
+    });
+
+    const onConnectError = vi.fn<(error: SocketIoConnectError) => void>();
+    const { socket, events } = connectClient(base, { onConnectError });
+
+    await vi.waitFor(() => expect(socket.status).toBe('open'));
+    expect(attempts).toBe(2);
+    expect(closes(events)).toEqual([
+      expect.objectContaining({ code: 1006, willReconnect: true })
+    ]);
+    expect(onConnectError).not.toHaveBeenCalled();
+  });
+
+  it('retries the server closing the Engine.IO connection on CONNECT, then reports it after five', async () => {
     let attempts = 0;
     const { base } = await startServer({}, (io) => {
       io.use((socket) => {
@@ -239,15 +270,8 @@ describe('against a real socket.io v4 server', () => {
     const onConnectError = vi.fn<(error: SocketIoConnectError) => void>();
     const { socket, events } = connectClient(base, { onConnectError });
 
-    await expectStaysDown(socket, () => attempts);
-    expect(closes(events)).toEqual([
-      expect.objectContaining({
-        code: 1008,
-        category: 'policy',
-        reason: 'socket.io: connection closed before CONNECT was acknowledged',
-        willReconnect: false
-      })
-    ]);
+    await expectStaysDown(socket, () => attempts, 5);
+    expect(closes(events)).toEqual(dropsThenRefusal(1005));
     expect(onConnectError).toHaveBeenCalledTimes(1);
     expect(onConnectError.mock.calls[0]?.[0]).toMatchObject({
       reason: 'closed-before-ack',

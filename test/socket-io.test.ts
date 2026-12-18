@@ -383,6 +383,9 @@ describe('refused connections stop reconnecting', () => {
     expect(error.message).toBe('unauthorized');
     expect(error.data).toEqual({ code: 401 });
     expect(error.closeCode).toBeUndefined();
+    expect(error.phase).toBe('awaiting-ack');
+    expect(error.attempt).toBe(1);
+    expect(error.elapsedMs).toEqual(expect.any(Number));
 
     // The raw transport is released, and nothing retries behind our back.
     await Promise.resolve();
@@ -397,47 +400,152 @@ describe('refused connections stop reconnecting', () => {
     expect(socket.status).toBe('open');
   });
 
-  it('treats a close right after CONNECT as a refusal, however late the close', async () => {
+  it('retries a 1006 drop before the CONNECT ack instead of refusing, however late the close', async () => {
     vi.useFakeTimers();
-    let seenByCallback: string[] = [];
-    const onConnectError = vi.fn(() => {
-      seenByCallback = events.map((event) => event.type);
-    });
+    const onConnectError = vi.fn();
     const { socket, events } = setup({ onConnectError });
     last().acceptConnection();
     last().serverSendRaw(HANDSHAKE);
     await Promise.resolve();
     expect(last().sent).toEqual(['40']);
 
-    // The observed server behaviour: error, then a 1006 close — here delivered
-    // after keepline's 50ms error grace period.
+    // A dropped handshake (mobile network, proxy, VPN): error, then a 1006
+    // close, here delivered after keepline's 50ms error grace period.
     last().serverError();
     vi.advanceTimersByTime(200);
-    expect(onConnectError).not.toHaveBeenCalled();
     last().serverClose({ code: 1006 });
 
-    const error = onlyCall(onConnectError);
-    expect(error).toMatchObject({
+    expect(onConnectError).not.toHaveBeenCalled();
+    const seen = events.map((event) => event.type);
+    expect(ofType(events, 'error')).toHaveLength(1);
+    expect(seen.indexOf('error')).toBeLessThan(seen.indexOf('close'));
+    expect(ofType(events, 'close')).toEqual([
+      expect.objectContaining({
+        code: 1006,
+        category: 'abnormal',
+        willReconnect: true
+      })
+    ]);
+    expect(socket.status).toBe('reconnecting');
+
+    // The next attempt is acknowledged and the session works.
+    vi.advanceTimersByTime(10);
+    expect(MockWebSocket.instances).toHaveLength(2);
+    await connect();
+    expect(socket.status).toBe('open');
+    expect(onConnectError).not.toHaveBeenCalled();
+  });
+
+  it.each([1000, 1005, 1011])(
+    'retries a %i close before the CONNECT ack without reporting it',
+    async (code) => {
+      const onConnectError = vi.fn();
+      const { socket, events } = setup({ onConnectError });
+      await awaitAck();
+      last().serverClose({ code });
+      expect(ofType(events, 'close')).toEqual([
+        expect.objectContaining({ code, willReconnect: true })
+      ]);
+      expect(socket.status).toBe('reconnecting');
+      expect(onConnectError).not.toHaveBeenCalled();
+    }
+  );
+
+  it('refuses once after five consecutive drops before the ack, then stops', async () => {
+    const onConnectError = vi.fn();
+    const { socket, events } = setup({ onConnectError });
+
+    for (let attempt = 1; attempt <= 5; attempt += 1) {
+      await vi.waitFor(() =>
+        expect(MockWebSocket.instances).toHaveLength(attempt)
+      );
+      await awaitAck();
+      last().serverClose({ code: 1006 });
+      if (attempt < 5) {
+        expect(socket.status).toBe('reconnecting');
+        expect(onConnectError).not.toHaveBeenCalled();
+      }
+    }
+
+    expect(onlyCall(onConnectError)).toMatchObject({
       reason: 'closed-before-ack',
       closeCode: 1006,
       data: undefined,
-      message: 'connection closed (1006) before CONNECT was acknowledged'
+      message: 'connection closed (1006) before CONNECT was acknowledged',
+      phase: 'awaiting-ack',
+      attempt: 5
     });
-    // Called after the transport error it follows and the 1008 close.
-    expect(seenByCallback.indexOf('error')).toBeGreaterThanOrEqual(0);
-    expect(seenByCallback.indexOf('error')).toBeLessThan(
-      seenByCallback.indexOf('close')
-    );
-    expect(ofType(events, 'error')).toHaveLength(1);
-    expect(ofType(events, 'close')[0]).toMatchObject({
-      code: 1008,
+    expect(
+      ofType(events, 'close').map(({ code, willReconnect }) => ({
+        code,
+        willReconnect
+      }))
+    ).toEqual([
+      { code: 1006, willReconnect: true },
+      { code: 1006, willReconnect: true },
+      { code: 1006, willReconnect: true },
+      { code: 1006, willReconnect: true },
+      { code: REFUSED_CLOSE_CODE, willReconnect: false }
+    ]);
+    expect(ofType(events, 'close')[4]).toMatchObject({
       category: 'policy',
-      reason: 'socket.io: connection closed before CONNECT was acknowledged',
-      willReconnect: false
+      reason: 'socket.io: connection closed before CONNECT was acknowledged'
     });
     expect(socket.status).toBe('closed');
-    vi.advanceTimersByTime(60_000);
-    expect(MockWebSocket.instances).toHaveLength(1);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(MockWebSocket.instances).toHaveLength(5);
+
+    // A deliberate reconnect() starts a fresh count: one drop is retried.
+    socket.reconnect();
+    await awaitAck();
+    last().serverClose({ code: 1006 });
+    expect(socket.status).toBe('reconnecting');
+    expect(onConnectError).toHaveBeenCalledTimes(1);
+  });
+
+  it('resets the drop count once the CONNECT is acknowledged', async () => {
+    const onConnectError = vi.fn();
+    const { socket } = setup({ onConnectError });
+    const dropBeforeAck = async (count: number) => {
+      for (let i = 0; i < count; i += 1) {
+        const next = MockWebSocket.instances.length + 1;
+        await awaitAck();
+        last().serverClose({ code: 1006 });
+        await vi.waitFor(() =>
+          expect(MockWebSocket.instances).toHaveLength(next)
+        );
+      }
+    };
+
+    await dropBeforeAck(4);
+    await connect();
+    expect(socket.status).toBe('open');
+    // The established session drops; that is not a pre-ack drop.
+    last().serverClose({ code: 1006 });
+    await vi.waitFor(() => expect(MockWebSocket.instances).toHaveLength(6));
+
+    await dropBeforeAck(4);
+    expect(socket.status).not.toBe('closed');
+    expect(onConnectError).not.toHaveBeenCalled();
+
+    await awaitAck();
+    last().serverClose({ code: 1006 });
+    expect(onlyCall(onConnectError).reason).toBe('closed-before-ack');
+    expect(socket.status).toBe('closed');
+  });
+
+  it('does not count 1001/1012/1013/1014 closes before the ack as drops', async () => {
+    const onConnectError = vi.fn();
+    const { socket } = setup({ onConnectError });
+    for (let attempt = 1; attempt <= 6; attempt += 1) {
+      await vi.waitFor(() =>
+        expect(MockWebSocket.instances).toHaveLength(attempt)
+      );
+      await awaitAck();
+      last().serverClose({ code: attempt % 2 ? 1006 : 1012 });
+      expect(socket.status).toBe('reconnecting');
+    }
+    expect(onConnectError).not.toHaveBeenCalled();
   });
 
   it('refuses the attempt when auth() throws', async () => {
@@ -457,7 +565,9 @@ describe('refused connections stop reconnecting', () => {
       reason: 'auth-failed',
       message: 'auth() failed: no token',
       data: undefined,
-      cause
+      cause,
+      phase: 'authorizing',
+      attempt: 1
     });
     expect(ofType(events, 'close')).toEqual([
       expect.objectContaining({
@@ -597,27 +707,32 @@ describe('refused connections stop reconnecting', () => {
     }
   );
 
-  it('reports a pre-ack close with its code and reason, keeping the close reason stable', async () => {
-    const onConnectError = vi.fn();
-    const { socket, events } = setup({ onConnectError });
-    await awaitAck();
-    last().serverClose({ code: 4401, reason: 'token expired' });
+  it.each([1008, 3000, 4001, 4401, 4403])(
+    'refuses at once on an auth-failure %i close before the ack, keeping the close reason stable',
+    async (code) => {
+      const onConnectError = vi.fn();
+      const { socket, events } = setup({ onConnectError });
+      await awaitAck();
+      last().serverClose({ code, reason: 'token expired' });
 
-    expect(onlyCall(onConnectError)).toMatchObject({
-      reason: 'closed-before-ack',
-      closeCode: 4401,
-      message:
-        'connection closed (4401 token expired) before CONNECT was acknowledged'
-    });
-    expect(ofType(events, 'close')).toEqual([
-      expect.objectContaining({
-        code: REFUSED_CLOSE_CODE,
-        reason: 'socket.io: connection closed before CONNECT was acknowledged',
-        willReconnect: false
-      })
-    ]);
-    expect(socket.status).toBe('closed');
-  });
+      expect(onlyCall(onConnectError)).toMatchObject({
+        reason: 'closed-before-ack',
+        closeCode: code,
+        message: `connection closed (${code} token expired) before CONNECT was acknowledged`
+      });
+      expect(ofType(events, 'close')).toEqual([
+        expect.objectContaining({
+          code: REFUSED_CLOSE_CODE,
+          reason:
+            'socket.io: connection closed before CONNECT was acknowledged',
+          willReconnect: false
+        })
+      ]);
+      expect(socket.status).toBe('closed');
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(MockWebSocket.instances).toHaveLength(1);
+    }
+  );
 
   it('still refuses when onConnectError throws', async () => {
     const onConnectError = vi.fn(() => {
@@ -625,7 +740,7 @@ describe('refused connections stop reconnecting', () => {
     });
     const { socket, events } = setup({ onConnectError });
     await awaitAck();
-    last().serverClose({ code: 1006 });
+    last().serverClose({ code: 4401 });
 
     expect(onConnectError).toHaveBeenCalledTimes(1);
     expect(ofType(events, 'close')).toEqual([
@@ -716,7 +831,9 @@ describe('refused connections stop reconnecting', () => {
         reason: 'closed-before-ack',
         closeCode: code,
         data: undefined,
-        message: `connection closed (${code} rejected) before CONNECT was acknowledged`
+        message: `connection closed (${code} rejected) before CONNECT was acknowledged`,
+        phase: pastHandshake ? 'authorizing' : 'handshake',
+        attempt: 1
       });
       expect(ofType(events, 'close')).toEqual([
         expect.objectContaining({
@@ -751,7 +868,7 @@ describe('refused connections stop reconnecting', () => {
       (ws: MockWebSocket) => ws.serverSendRaw('44{"message":"no"}')
     ],
     ['session-ended', (ws: MockWebSocket) => ws.serverSendRaw('1')],
-    ['closed-before-ack', (ws: MockWebSocket) => ws.serverClose()]
+    ['closed-before-ack', (ws: MockWebSocket) => ws.serverClose({ code: 4401 })]
   ])(
     'delivers a transport error held before a %s refusal first',
     async (reason, refuse) => {
@@ -773,6 +890,75 @@ describe('refused connections stop reconnecting', () => {
       expect(socket.status).toBe('closed');
     }
   );
+});
+
+describe('SocketIoConnectError context', () => {
+  it('reports the time since the WebSocket opened', async () => {
+    vi.useFakeTimers();
+    const onConnectError = vi.fn();
+    setup({ onConnectError });
+    vi.advanceTimersByTime(1_000); // time before open does not count
+    last().acceptConnection();
+    last().serverSendRaw(HANDSHAKE);
+    await Promise.resolve();
+    vi.advanceTimersByTime(140);
+    last().serverSendRaw(
+      '44{"message":"The request requires valid user authorization"}'
+    );
+    expect(onlyCall(onConnectError)).toMatchObject({
+      reason: 'connect-error',
+      phase: 'awaiting-ack',
+      attempt: 1,
+      elapsedMs: 140
+    });
+  });
+
+  it('leaves elapsedMs undefined when the WebSocket never opened', () => {
+    const onConnectError = vi.fn();
+    setup({ onConnectError });
+    last().serverClose({ code: 4403 });
+    expect(onlyCall(onConnectError)).toMatchObject({
+      reason: 'closed-before-ack',
+      phase: 'handshake',
+      attempt: 1,
+      elapsedMs: undefined
+    });
+  });
+
+  it('counts attempts since the last acknowledged CONNECT', async () => {
+    const onConnectError = vi.fn();
+    const { socket } = setup({ onConnectError });
+    // Attempt 1 drops before the handshake, attempt 2 after the CONNECT.
+    last().acceptConnection();
+    last().serverClose({ code: 1006 });
+    await vi.waitFor(() => expect(MockWebSocket.instances).toHaveLength(2));
+    await awaitAck();
+    last().serverClose({ code: 1006 });
+    await vi.waitFor(() => expect(MockWebSocket.instances).toHaveLength(3));
+    await awaitAck();
+    last().serverSendRaw('44{"message":"no"}');
+    expect(onlyCall(onConnectError)).toMatchObject({
+      reason: 'connect-error',
+      attempt: 3
+    });
+
+    // A refusal ends the sequence; an ack resets it too.
+    socket.reconnect();
+    await connect();
+    last().serverClose({ code: 1006 });
+    await vi.waitFor(() => expect(MockWebSocket.instances).toHaveLength(5));
+    await awaitAck();
+    last().serverSendRaw('44{"message":"no"}');
+    expect(onConnectError).toHaveBeenCalledTimes(2);
+    expect(onConnectError.mock.calls[1]?.[0]).toMatchObject({ attempt: 1 });
+  });
+
+  it('leaves the context fields undefined on a hand-made error', () => {
+    const error = new SocketIoConnectError('x');
+    expect(error.attempt).toBeUndefined();
+    expect(error.elapsedMs).toBeUndefined();
+    expect(error.phase).toBeUndefined();
+  });
 });
 
 describe('reconnecting from onConnectError', () => {
@@ -801,7 +987,7 @@ describe('reconnecting from onConnectError', () => {
     created.push(socket);
 
     await awaitAck();
-    last().serverClose({ code: 1006 });
+    last().serverClose({ code: 4401 });
 
     // The refused attempt is fully reported before the callback runs.
     expect(seen[0]).toEqual({ status: 'closed', closes: [1008] });

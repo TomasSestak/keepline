@@ -267,7 +267,7 @@ What it handles, per connection:
 
 `status === 'open'` therefore means the server acknowledged the CONNECT, not merely that the WebSocket opened, and keepline's `connectTimeoutMs` covers the whole handshake. Liveness comes from the server's own ping cadence, so leave `heartbeat` and `staleAfterMs` unset.
 
-**Refused connections are not retried.** A server refuses with a `44` CONNECT_ERROR (an auth middleware calling `next(new Error(...))`), by ending the session (`1` or `41`) instead of acknowledging, or by closing the WebSocket right after the client's `40`, typically with a bare `1006`. A gateway or proxy in front of it may also turn the connection away before the `40` is sent, by closing with an auth-failure code (`1008`, `3000`, `4001`, `4401` or `4403`). All are reported as a `1008` close (`category: 'policy'`, exported as `REFUSED_CLOSE_CODE`), which keepline never retries, so an expired token does not turn into a reconnect loop. A throwing `auth()` is treated the same way. The socket settles `closed`, and the app calls `socket.reconnect()` once it has fresh credentials:
+**Refused connections are not retried.** A server refuses with a `44` CONNECT_ERROR (an auth middleware calling `next(new Error(...))`) or by ending the session (`1` or `41`) instead of acknowledging. A server, gateway or proxy may also close the WebSocket with an auth-failure code (`1008`, `3000`, `4001`, `4401` or `4403`) at any point before the ack. All are reported as a `1008` close (`category: 'policy'`, exported as `REFUSED_CLOSE_CODE`), which keepline never retries, so an expired token does not turn into a reconnect loop. A throwing `auth()` is treated the same way. The socket settles `closed`, and the app calls `socket.reconnect()` once it has fresh credentials:
 
 ```ts
 onClose: ({ category, willReconnect }) => {
@@ -282,9 +282,17 @@ onClose: ({ category, willReconnect }) => {
 | `'connect-error'` | `44` CONNECT_ERROR | The server's `message`, and its `data` |
 | `'auth-failed'` | `auth()` threw, rejected or returned something unsendable; nothing was sent | The original error as `cause` |
 | `'session-ended'` | The server sent `1` or `41` instead of acknowledging | — |
-| `'closed-before-ack'` | The WebSocket closed after the `40`, before the ack; or before the `40`, with an auth-failure code | `closeCode`, also in the message |
+| `'closed-before-ack'` | The WebSocket closed before the ack with an auth-failure code; or five attempts in a row dropped after the `40`, before the ack (see below) | `closeCode` of the last close, also in the message |
 
-Only `'connect-error'` is certainly the server rejecting the client. A `'closed-before-ack'` with `closeCode: 1006` is what a rejecting proxy looks like, and also what a network drop right after the `40` looks like. If your handler logs the user out or shows a login error, branch on `error.reason` and do that only for the server's own rejections:
+Every `SocketIoConnectError` the codec creates also says where the attempt was and when it ended, so a report explains itself:
+
+| Field | Meaning |
+| --- | --- |
+| `phase` | `'handshake'` (waiting for Engine.IO's `0`, possibly before the WebSocket opened), `'authorizing'` (`auth()` resolving, nothing sent) or `'awaiting-ack'` (`40` sent, no answer) |
+| `attempt` | 1-based attempt number since the last acknowledged CONNECT or the last refusal, so `5` for a refusal after five drops |
+| `elapsedMs` | Milliseconds from the WebSocket's `open` to the refusal; `undefined` if it never opened |
+
+Only `'connect-error'` is certainly the server rejecting the client. If your handler logs the user out or shows a login error, branch on `error.reason` and do that only for the server's own rejections:
 
 ```ts
 onConnectError: (error) => {
@@ -295,7 +303,9 @@ onConnectError: (error) => {
 
 `socket.reconnect()` works from inside the callback and starts a new attempt immediately, with no backoff, just as it does from `onClose`. Call it once something has changed, such as fresh credentials, not on every refusal, or a server that keeps refusing becomes a tight loop.
 
-A close *before* the CONNECT is sent (before the Engine.IO handshake, or while an async `auth()` resolves) is handled like any other dropped connection: retried when its code is retryable (a bare `1006`, for instance), not retried when keepline's close-code policy says it is not. The exception is an auth-failure code (`1008`, `3000`, `4001`, `4401`, `4403`), which is a refusal as described above. A close carrying a deliberate "come back later" code (1001, 1012, 1013, 1014) is retried even while the CONNECT is pending. Any other close in that window can't be told apart from a refusal, so it counts as one.
+**A connection that drops before the ack is retried.** A close with no `44` and no auth-failure code is a transport drop, not a refusal: a mobile network switching, a proxy or load balancer cutting the connection, a VPN reconnecting. Browsers report all of these as a bare `1006`. The codec passes such a close on with its own code, so keepline retries it with its usual backoff and `reconnect.attempts` budget, and `onConnectError` is not called. That holds before the `40` is sent (before the Engine.IO handshake, or while an async `auth()` resolves) and after it. A close keepline's close-code policy does not retry, such as a `1002` protocol error, settles `closed` without a report.
+
+A server that turns clients away by dropping the connection right after the `40`, with no `44`, would make that a retry loop, so drops after the `40` are counted: the fifth in a row, with no acknowledged CONNECT in between, is reported as a `'closed-before-ack'` refusal with `attempt: 5`, and the socket stops as for any refusal. With the default backoff (500 ms doubling, equal jitter) that is at most about 7.5 seconds of retrying. An acknowledged CONNECT, any refusal, or a `socket.reconnect()` after one starts the count again. The count belongs to the codec, so give every socket its own `socketIo()`, as you would anyway for its `auth` and namespace. If you set `reconnect.attempts` below 5, keepline's budget runs out first: the socket settles `gave-up` with no `onConnectError` call. A close carrying a deliberate "come back later" code (1001, 1012, 1013, 1014) is retried and not counted.
 
 A server-side `socket.disconnect()` is retried like any other disconnect. If your server uses it to kick clients, veto that one case, or the client reconnects straight back:
 
